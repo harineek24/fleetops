@@ -1,0 +1,17 @@
+# Go
+backend/server
+*.exe
+
+# Node (Phase 4)
+node_modules/
+frontend/dist/
+
+# Editor/OS noise
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Local env overrides
+.env
+.env.local

@@ -1,0 +1,78 @@
+# docker-compose.yml — the whole FleetOps stack, one command: docker compose up
+#
+# WHY COMPOSE: four cooperating services (vendor mock, database, backend,
+# frontend) with networking, startup ordering, and per-service config is
+# exactly what compose exists for. Each service gets a DNS name matching its
+# key below (backend reaches the DB at host "postgres"), and the same
+# containers later redeploy to Kubernetes unchanged (stretch goal).
+
+services:
+  # ---- Layer 1: the simulated vendor hardware ----
+  # DMTF's official Redfish Mockup Server — the real conformance-test mock,
+  # not something we invented. It pretends to be a rack of BMCs
+  # (iDRAC/iLO-style controllers) speaking the actual Redfish protocol.
+  # By default it serves the bundled "public-rackmount1" mockup at
+  # http://redfish-mock:8000/redfish/v1, including a ComputerSystem at
+  # /redfish/v1/Systems/437XR1138R2 with PowerState, Status.Health, Model.
+  redfish-mock:
+    image: dmtf/redfish-mockup-server:latest
+    ports:
+      - "8000:8000" # exposed on the host so YOU can curl the mock directly while developing
+
+  # ---- Layer 3: persistence ----
+  postgres:
+    image: postgres:16-alpine # alpine variant: same Postgres, much smaller image
+    environment:
+      POSTGRES_USER: fleetops
+      POSTGRES_PASSWORD: fleetops # local dev only — real deployments inject secrets, never commit them
+      POSTGRES_DB: fleetops       # created automatically on first boot
+    volumes:
+      # Named volume so data survives `docker compose down` (without -v).
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432" # exposed so you can inspect with psql/pgAdmin from the host
+    healthcheck:
+      # pg_isready exits 0 once Postgres accepts connections. The backend's
+      # depends_on waits for THIS, not just "container started" — a
+      # postgres container is up seconds before the server inside is ready.
+      test: ["CMD-SHELL", "pg_isready -U fleetops -d fleetops"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ---- Layers 2 & 4: the Go backend (poller + REST API) ----
+  backend:
+    build: ./backend # built from backend/Dockerfile
+    environment:
+      # Standard libpq-style URL; host "postgres" resolves via compose DNS.
+      # sslmode=disable is correct inside a private compose network.
+      DATABASE_URL: postgres://fleetops:fleetops@postgres:5432/fleetops?sslmode=disable
+      PORT: "8080"
+      # Where the poller (Phase 2) will find the vendor API.
+      REDFISH_BASE_URL: http://redfish-mock:8000
+    ports:
+      - "8080:8080" # host access for curl + the frontend dev server
+    depends_on:
+      postgres:
+        condition: service_healthy # gate on pg_isready (see healthcheck above)
+      redfish-mock:
+        condition: service_started # mock has no healthcheck; started is enough for Phase 1
+    healthcheck:
+      # busybox wget ships in the alpine runtime image; --spider = HEAD-ish
+      # probe, fail on non-2xx. Hits our /healthz, which also pings the DB.
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # ---- Layer 5: the dashboard (placeholder until Phase 4) ----
+  frontend:
+    build: ./frontend # currently nginx serving a static page
+    ports:
+      - "5173:80" # 5173 to match Vite's conventional port once the real frontend lands
+    depends_on:
+      - backend
+
+# Named volumes declared here; compose manages their lifecycle.
+volumes:
+  pgdata:
